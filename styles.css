@@ -1,0 +1,23 @@
+.note-transcription-status {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  cursor: pointer;
+}
+.note-transcription-icon {
+  display: inline-flex;
+}
+.note-transcription-icon svg {
+  width: var(--icon-xs, 14px);
+  height: var(--icon-xs, 14px);
+}
+.note-transcription-status.is-recording {
+  color: var(--color-red);
+}
+.note-transcription-status.is-recording .note-transcription-icon {
+  animation: note-transcription-pulse 1.2s ease-in-out infinite;
+}
+@keyframes note-transcription-pulse {
+  0%, 100% { opacity: 1; }
+  50% { opacity: 0.35; }
+}
