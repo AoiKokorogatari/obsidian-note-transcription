@@ -1,8 +1,8 @@
 # Obsidian Note Transcription
 
-Talk into your microphone, or record a lecture, and the words are typed into your note inside a foldable callout. There is no key, no account and nothing else to install.
+Talk into your microphone, or record a lecture, and the words are typed into your note inside a foldable callout.
 
-Your speech is transcribed by Whisper Large v3 Turbo on Cloudflare's servers.
+Whisper runs **on your own computer**: no key, no account, no cloud. The plugin downloads Whisper and the model for you, then starts and stops them by itself.
 
 ## Install
 
@@ -10,11 +10,24 @@ Your speech is transcribed by Whisper Large v3 Turbo on Cloudflare's servers.
 2. Put them in `.obsidian/plugins/obsidian-note-transcription/` inside your vault (on macOS, Cmd+Shift+. shows hidden folders).
 3. In Obsidian, open Settings → Community plugins, reload the list and enable **Obsidian Note Transcription**.
 
-If you used **Voice Scribe** before, your settings are copied the first time this plugin starts. Then disable and delete Voice Scribe, otherwise you'll have two microphones in the status bar. Its Whisper download can be deleted too: `~/Library/Application Support/Voice Scribe/` on macOS, `%APPDATA%\Voice Scribe\` on Windows, `~/.local/share/voice-scribe/` on Linux.
+The first time you click the microphone, the plugin downloads what is missing and shows the progress in the status bar:
+
+- **The Whisper program.** On a Mac with Homebrew's `whisper-cpp` installed, that one is used and nothing is downloaded. This is the fastest option on Apple Silicon. Otherwise it's Mozilla's whisperfile on macOS and Linux (about 300 MB) or whisper.cpp on Windows (about 10 MB).
+- **The model** you chose in settings (see below).
+
+### Coming from Voice Scribe
+
+Your settings are copied the first time this plugin starts, and the Whisper files Voice Scribe downloaded are used where they are. So disable and delete the **Voice Scribe plugin**, otherwise you'll have two microphones in the status bar, but **keep its folder of downloads**:
+
+- macOS: `~/Library/Application Support/Voice Scribe/`
+- Windows: `%APPDATA%\Voice Scribe\`
+- Linux: `~/.local/share/voice-scribe/`
+
+New installs use a folder named after this plugin in the same place.
 
 ## Updates
 
-The plugin checks this repository when Obsidian starts and every 6 hours. A new version is downloaded, verified against GitHub's checksum and loaded without a restart, but never while you're recording. You can turn this off, or check immediately, under Settings → Obsidian Note Transcription → Updates.
+The plugin checks this repository when Obsidian starts and every 6 hours. A new version is downloaded, verified against GitHub's checksum and loaded without a restart, but never while you're recording or while Whisper is downloading. You can turn this off, or check immediately, under Settings → Obsidian Note Transcription → Updates.
 
 ## Dictating
 
@@ -27,7 +40,7 @@ The plugin checks this repository when Obsidian starts and every 6 hours. A new 
    ```
 4. Click again to stop. If nothing was said, the callout is removed.
 
-If the connection drops, the plugin keeps your words and retries for up to 10 minutes.
+Whisper starts when you click, which takes a few seconds for Base and up to half a minute for Large. What you say meanwhile is kept and transcribed. It shuts down after 15 idle minutes and when Obsidian closes.
 
 ## Recording a lecture
 
@@ -38,31 +51,34 @@ Run **Start/stop lecture recording**, or set **Microphone button starts → Lect
 - saves the audio (about 15 MB per hour) in `Recordings/` and embeds it above the transcript
 - keeps the screen awake
 
-If transcription stops for any reason, the audio is still recorded. Ask the lecturer before recording; some universities require permission.
+Plug in the charger, and don't close the laptop lid. Ask the lecturer before recording; some universities require permission.
+
+## Choosing a model
+
+| Model | Download | Memory | Good for |
+|---|---|---|---|
+| Base | 148 MB | about 400 MB | Clear speech on any computer |
+| Large v3 Turbo | 1.6 GB | about 2 GB | Best accuracy, especially for Romanian. Best on Apple Silicon or a recent PC |
+
+Switch under Settings → Obsidian Note Transcription → Model.
 
 ## Better accuracy
 
+- Choose **Large v3 Turbo**.
 - Set **Language** to the language being spoken.
 - Add names and technical terms to **Vocabulary**.
 - Keep the microphone close, and speak in full sentences.
 
-## The free daily limit
-
-Cloudflare gives each account 10,000 free "neurons" a day. At [46.63 per minute of audio](https://developers.cloudflare.com/workers-ai/platform/pricing/) that is about **3.5 hours of speech a day**, shared by everyone who uses this plugin. Silence isn't sent, so it doesn't count. When the limit is reached, the plugin says so and transcription resumes at midnight UTC. On Cloudflare's free plan, going over it stops the service rather than costing money.
-
 ## Privacy
 
-While you record, the audio of your speech goes to the transcription service and on to Cloudflare's Whisper. The service stores nothing, and Cloudflare states that it [doesn't keep or train on it](https://developers.cloudflare.com/workers-ai/platform/data-usage/). Lecture recordings stay in your vault.
+Audio and text never leave your computer, unless you turn off **Run Whisper for me** and enter the address of a server elsewhere. The plugin only goes online to download Whisper, the model and its own updates.
 
-## Setting up the transcription service (maintainer, once)
+## Troubleshooting
 
-People who install the plugin don't do this.
-
-[![Deploy to Cloudflare](https://deploy.workers.cloudflare.com/button)](https://deploy.workers.cloudflare.com/?url=https://github.com/AoiKokorogatari/obsidian-note-transcription/tree/main/service)
-
-1. Click the button, sign in to Cloudflare or create a free account, and accept the suggested settings. Stay on the free plan.
-2. Copy the address it gives you, like `https://note-transcription.your-name.workers.dev`.
-3. Put it in `SERVICE_URL` in `src/config.ts` and release a new version.
+- **Whisper won't start on a Mac:** run `brew install whisper-cpp` in Terminal, and the plugin uses it automatically. The downloaded whisperfile needs Apple's command line tools the first time it runs on Apple Silicon.
+- **Windows asks about `whisper-server.exe`:** it's the official whisper.cpp build from GitHub.
+- **The microphone does nothing on macOS:** allow Obsidian in System Settings → Privacy & Security → Microphone.
+- Error messages include Whisper's own output, which helps to find the cause.
 
 ## Development
 

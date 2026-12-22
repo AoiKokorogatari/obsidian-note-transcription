@@ -1,4 +1,4 @@
-/** 16-bit mono WAV, which the Whisper service accepts as is. */
+/** 16-bit mono WAV, which Whisper servers accept as is. */
 export function encodeWav(samples: Float32Array, rate: number): ArrayBuffer {
   const buf = new ArrayBuffer(44 + samples.length * 2);
   const v = new DataView(buf);

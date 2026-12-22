@@ -1,13 +1,13 @@
 {
   "name": "obsidian-note-transcription",
-  "version": "2.0.0",
+  "version": "2.1.0",
   "private": true,
   "description": "Dictation and lecture transcription into the active Obsidian note.",
   "main": "main.js",
   "scripts": {
     "dev": "node esbuild.config.mjs",
     "build": "tsc -noEmit -skipLibCheck && node esbuild.config.mjs production",
-    "test": "esbuild src/transcriber.ts src/segmenter.ts src/updater.ts --bundle --platform=node --format=esm --outdir=.test-build --out-extension:.js=.mjs && node --test tests/*.test.mjs"
+    "test": "esbuild src/segmenter.ts src/updater.ts src/server.ts src/transcriber.ts --bundle --alias:obsidian=./tests/obsidian-stub.mjs --platform=node --format=esm --outdir=.test-build --out-extension:.js=.mjs && node --test tests/*.test.mjs"
   },
   "license": "MIT",
   "devDependencies": {

@@ -12,11 +12,12 @@ import {
 } from "obsidian";
 import * as nodeFs from "fs";
 import { EditorView, ViewUpdate } from "@codemirror/view";
-import { GITHUB_REPO, SERVICE_URL } from "./config";
+import { GITHUB_REPO } from "./config";
 import { cleanTranscript } from "./filters";
 import { Chunk, ChunkedRecorder } from "./recorder";
+import { MODELS, WhisperServer } from "./server";
 import { DEFAULT_SETTINGS, NoteTranscriptionSettings, NoteTranscriptionSettingTab } from "./settings";
-import { DailyLimitError, Transcriber } from "./transcriber";
+import { transcribe, TranscribeOptions } from "./transcriber";
 import { installRelease, installedVersion, isNewer, Release } from "./updater";
 
 const UPDATE_INTERVAL_MS = 6 * 60 * 60 * 1000;
@@ -39,10 +40,6 @@ interface Session {
   /** Serial, so text is inserted in the order it was spoken. */
   queue: Promise<void>;
   pending: number;
-  /** The connection is down and the current utterance is being retried. */
-  retrying: boolean;
-  /** Transcription gave up; later utterances are skipped. */
-  failed: boolean;
   mode: Mode;
   /** End (ms from start) of the last transcribed utterance, to detect long gaps → new paragraph. */
   lastEndMs: number;
@@ -56,20 +53,9 @@ type Mode = "dictation" | "lecture";
 
 export default class NoteTranscriptionPlugin extends Plugin {
   settings: NoteTranscriptionSettings;
-  private transcriber = new Transcriber(async (body) => {
-    const res = await requestUrl({
-      url: SERVICE_URL.replace(/\/+$/, "") + "/transcribe",
-      method: "POST",
-      contentType: "application/json",
-      body: JSON.stringify(body),
-      throw: false,
-    });
-    try {
-      return { status: res.status, body: res.json ?? {} };
-    } catch {
-      return { status: res.status, body: {} }; // an error page instead of JSON
-    }
-  });
+  server: WhisperServer;
+  /** Human-readable progress of a running download / startup, shown in the status bar and settings. */
+  setupProgress = "";
   private unloaded = false;
   private recorder: ChunkedRecorder | null = null;
   private starting = false;
@@ -81,6 +67,17 @@ export default class NoteTranscriptionPlugin extends Plugin {
 
   async onload(): Promise<void> {
     await this.loadSettings();
+
+    this.server = new WhisperServer(() => ({
+      model: this.settings.whisperModel,
+      port: this.settings.port,
+      customServerPath: this.settings.customServerPath,
+      idleMinutes: this.settings.idleMinutes,
+      beamSearch: this.settings.beamSearch,
+    }));
+    this.server.onStateChange = () => this.updateStatus();
+    // Make sure Whisper doesn't outlive Obsidian.
+    this.registerDomEvent(window, "beforeunload", () => this.server.stop());
 
     // Microphone button lives in the status bar (bottom right).
     this.statusEl = this.addStatusBarItem();
@@ -138,6 +135,63 @@ export default class NoteTranscriptionPlugin extends Plugin {
     this.recorder?.stop();
     this.recorder = null;
     this.releaseWakeLock();
+    this.server?.stop();
+  }
+
+  private get managed(): boolean {
+    return this.settings.serverMode === "managed";
+  }
+
+  private needsSetup(): boolean {
+    return this.managed && (!this.server.serverProgram() || !this.server.isModelInstalled(this.settings.whisperModel));
+  }
+
+  /** Download whatever is missing, showing progress. Throws on failure (after telling the user). */
+  async runSetup(): Promise<void> {
+    if (!this.needsSetup()) return;
+    const notice = new Notice("Note Transcription: setting up Whisper (one-time download)…", 0);
+    try {
+      await this.server.ensureInstalled((label, f) => {
+        this.setupProgress = f === null ? `${label}…` : `${label} ${Math.round(f * 100)}%`;
+        notice.setMessage("Note Transcription: " + this.setupProgress);
+        this.updateStatus();
+      });
+      notice.hide();
+      new Notice("Note Transcription: Whisper is ready. Click the microphone to start dictating.", 8000);
+    } catch (e) {
+      notice.hide();
+      new Notice("Note Transcription: setup failed. " + String((e as Error)?.message ?? e), 15000);
+      throw e;
+    } finally {
+      this.setupProgress = "";
+      this.updateStatus();
+    }
+  }
+
+  /** Where and how to send audio; starts the managed server if needed. */
+  async transcribeOptions(): Promise<TranscribeOptions> {
+    if (this.managed) {
+      const endpoint = await this.server.ensureRunning();
+      return { endpoint, model: "", language: this.settings.language };
+    }
+    return { endpoint: this.settings.endpoint, model: this.settings.model, language: this.settings.language };
+  }
+
+  /** Start Whisper in the background so it's warm by the time the first chunk arrives. */
+  private warmUp(): void {
+    if (!this.managed || this.server.isRunning) return;
+    this.setupProgress = `Starting Whisper (${this.settings.whisperModel})…`;
+    this.updateStatus();
+    this.server
+      .ensureRunning()
+      .catch((e) => {
+        console.error("Note Transcription: server start failed", e);
+        new Notice("Note Transcription: couldn't start Whisper. " + String((e as Error)?.message ?? e), 15000);
+      })
+      .finally(() => {
+        this.setupProgress = "";
+        this.updateStatus();
+      });
   }
 
   private tick(): void {
@@ -185,7 +239,7 @@ export default class NoteTranscriptionPlugin extends Plugin {
       }
       if (this.isBusy) {
         this.waitingVersion = newVersion;
-        return `Version ${newVersion} is downloaded and starts when you finish recording.`;
+        return `Version ${newVersion} is downloaded and starts when the plugin is idle.`;
       }
       await this.reload(newVersion);
       return `Updated to version ${newVersion}.`;
@@ -195,7 +249,7 @@ export default class NoteTranscriptionPlugin extends Plugin {
   }
 
   private get isBusy(): boolean {
-    return this.starting || !!this.recorder || this.sessions.size > 0;
+    return this.starting || !!this.recorder || this.sessions.size > 0 || this.server.isInstalling;
   }
 
   private async reload(version: string): Promise<void> {
@@ -210,18 +264,30 @@ export default class NoteTranscriptionPlugin extends Plugin {
   }
 
   async loadSettings(): Promise<void> {
-    const data = (await this.loadData()) ?? (await this.loadVoiceScribeSettings());
+    const own = await this.loadData();
+    // Settings this plugin has never saved come from its predecessor, Voice Scribe, if that was installed.
+    const data = { ...(await this.loadVoiceScribeSettings()), ...own };
     this.settings = Object.assign({}, DEFAULT_SETTINGS);
+    let imported = false;
     for (const key of Object.keys(DEFAULT_SETTINGS) as (keyof NoteTranscriptionSettings)[]) {
-      if (typeof data[key] === typeof DEFAULT_SETTINGS[key]) Object.assign(this.settings, { [key]: data[key] });
+      if (typeof data[key] !== typeof DEFAULT_SETTINGS[key]) continue;
+      Object.assign(this.settings, { [key]: data[key] });
+      imported = imported || own?.[key] === undefined;
     }
+    // Keep the imported values even after Voice Scribe is deleted.
+    if (imported) await this.saveSettings();
   }
 
-  /** On first run, carry over the settings of this plugin's predecessor, Voice Scribe. */
   private async loadVoiceScribeSettings(): Promise<Record<string, unknown>> {
     try {
       const file = normalizePath(`${this.app.vault.configDir}/plugins/voice-scribe/data.json`);
-      return JSON.parse(await this.app.vault.adapter.read(file));
+      const data = JSON.parse(await this.app.vault.adapter.read(file));
+      if ((data.settingsVersion ?? 1) < 2) {
+        // Before Voice Scribe 1.3 these had other meanings.
+        delete data.chunkSeconds;
+        delete data.silenceThreshold;
+      }
+      return data;
     } catch {
       return {};
     }
@@ -291,8 +357,18 @@ export default class NoteTranscriptionPlugin extends Plugin {
   private audioBackup: { path: string; write: (b: Blob) => void; done: () => Promise<void> } | null = null;
 
   private async start(mode: Mode = "dictation"): Promise<void> {
-    if (!SERVICE_URL) {
-      new Notice("Note Transcription: the transcription service isn't set up yet. It will arrive in an automatic update.", 10000);
+    if (this.server.isInstalling) {
+      new Notice("Note Transcription: still downloading Whisper. " + this.setupProgress);
+      return;
+    }
+    if (this.needsSetup()) {
+      const size = MODELS[this.settings.whisperModel].sizeMB;
+      new Notice(`Note Transcription: first, Whisper needs a one-time download (about ${size} MB).`);
+      try {
+        await this.runSetup();
+      } catch {
+        /* already reported */
+      }
       return;
     }
     const view = this.app.workspace.getActiveViewOfType(MarkdownView) ?? this.findMarkdownView();
@@ -342,6 +418,7 @@ export default class NoteTranscriptionPlugin extends Plugin {
     this.audioBackup = backup;
     if (lecture) this.acquireWakeLock();
     this.updateStatus();
+    this.warmUp();
   }
 
   private stop(): void {
@@ -364,23 +441,6 @@ export default class NoteTranscriptionPlugin extends Plugin {
       await session.queue;
       this.finish(session);
     })();
-  }
-
-  /** Transcription gave up. A lecture keeps recording if its audio is being saved; a dictation stops. */
-  private transcriptionFailed(session: Session, e: Error): void {
-    console.error("Note Transcription: transcription stopped", e);
-    session.failed = true;
-    const recording = this.current === session;
-    const keepRecording = recording && !!session.audioPath;
-    const reason =
-      e instanceof DailyLimitError
-        ? `today's free transcription time is used up. It renews at ${moment.utc().endOf("day").add(1, "ms").local().format("HH:mm")}.`
-        : e.message;
-    new Notice(
-      `Note Transcription: transcription stopped: ${reason}` + (keepRecording ? " The audio is still being recorded." : ""),
-      15000
-    );
-    if (recording && !keepRecording) this.stop();
   }
 
   /** Insert an empty foldable callout at the cursor and start a session pointing inside it. */
@@ -434,8 +494,6 @@ export default class NoteTranscriptionPlugin extends Plugin {
       transcript: "",
       queue: Promise.resolve(),
       pending: 0,
-      retrying: false,
-      failed: false,
       mode,
       lastEndMs: 0,
       paraChars: 0,
@@ -447,20 +505,13 @@ export default class NoteTranscriptionPlugin extends Plugin {
   }
 
   private enqueue(session: Session, chunk: Chunk): void {
+    if (this.managed && this.server.isRunning) this.server.touch(); // don't idle-stop mid-dictation
     session.pending++;
     this.updateStatus();
     session.queue = session.queue.then(async () => {
       try {
-        if (session.failed || this.unloaded) return;
-        const raw = await this.transcriber.transcribe(chunk.wav, {
-          language: this.settings.language,
-          prompt: this.buildPrompt(session),
-          onRetry: () => {
-            session.retrying = true;
-            this.updateStatus();
-          },
-          cancelled: () => this.unloaded,
-        });
+        if (this.unloaded) return;
+        const raw = await this.transcribeChunk(chunk, this.buildPrompt(session));
         const quiet = chunk.level < Math.max(this.settings.silenceThreshold, 0.01) * 3 || chunk.speechMs < 800;
         const text = cleanTranscript(raw, quiet);
         if (text) {
@@ -469,13 +520,27 @@ export default class NoteTranscriptionPlugin extends Plugin {
           session.lastEndMs = chunk.endMs;
         }
       } catch (e) {
-        if (!this.unloaded) this.transcriptionFailed(session, e as Error);
+        if (this.unloaded) return;
+        console.error("Note Transcription: transcription failed", e);
+        this.notifyOnce("Note Transcription: transcription failed. " + String((e as Error)?.message ?? e));
       } finally {
-        session.retrying = false;
         session.pending--;
         this.updateStatus();
       }
     });
+  }
+
+  private async transcribeChunk(chunk: Chunk, prompt: string): Promise<string> {
+    const options = await this.transcribeOptions();
+    try {
+      return await transcribe(chunk.wav, options, prompt);
+    } catch (e) {
+      // If Whisper crashed on the way, start it again and give these words a second chance.
+      // The connection breaks slightly before the crash itself is noticed.
+      await sleep(500);
+      if (!this.managed || this.server.isRunning || this.unloaded) throw e;
+      return transcribe(chunk.wav, await this.transcribeOptions(), prompt);
+    }
   }
 
   /**
@@ -490,6 +555,15 @@ export default class NoteTranscriptionPlugin extends Plugin {
     if (tail) parts.push(tail);
     else if (this.settings.language === "ro") parts.push(RO_HINT);
     return parts.join(" ");
+  }
+
+  private lastError = { msg: "", at: 0 };
+  /** Show an error, but not the same one over and over for every chunk. */
+  private notifyOnce(msg: string): void {
+    const now = Date.now();
+    if (msg === this.lastError.msg && now - this.lastError.at < 30_000) return;
+    this.lastError = { msg, at: now };
+    new Notice(msg, 10000);
   }
 
   private isAlive(s: Session): boolean {
@@ -566,12 +640,9 @@ export default class NoteTranscriptionPlugin extends Plugin {
         : "Listening"
       : "";
     let pending = 0;
-    let retrying = false;
-    for (const s of this.sessions) {
-      pending += s.pending;
-      retrying = retrying || s.retrying;
-    }
-    if (pending > 0) label += (label ? " · " : "") + (retrying ? "reconnecting" : `transcribing ${pending}`);
+    for (const s of this.sessions) pending += s.pending;
+    if (this.setupProgress) label += (label ? " · " : "") + this.setupProgress;
+    else if (pending > 0) label += (label ? " · " : "") + `transcribing ${pending}`;
     this.labelEl.setText(label);
     this.statusEl.setAttr("aria-label", recording ? "Stop listening" : "Start listening (Note Transcription)");
     this.statusEl.setAttr("data-tooltip-position", "top");

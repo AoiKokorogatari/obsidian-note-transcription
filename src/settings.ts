@@ -1,7 +1,19 @@
 import { App, Notice, PluginSettingTab, Setting } from "obsidian";
 import type NoteTranscriptionPlugin from "./main";
+import { MODELS, ModelId } from "./server";
+import { transcribe } from "./transcriber";
+import { encodeWav } from "./wav";
 
 export interface NoteTranscriptionSettings {
+  /** managed = the plugin downloads and runs Whisper itself; external = use a server you run. */
+  serverMode: "managed" | "external";
+  whisperModel: ModelId;
+  port: number;
+  idleMinutes: number;
+  customServerPath: string;
+  endpoint: string;
+  model: string;
+  beamSearch: boolean;
   language: string;
   deviceId: string;
   chunkSeconds: number;
@@ -20,6 +32,14 @@ export interface NoteTranscriptionSettings {
 }
 
 export const DEFAULT_SETTINGS: NoteTranscriptionSettings = {
+  serverMode: "managed",
+  whisperModel: "base",
+  port: 8178,
+  idleMinutes: 15,
+  customServerPath: "",
+  endpoint: "http://127.0.0.1:8080/inference",
+  model: "",
+  beamSearch: true,
   language: "auto",
   deviceId: "",
   chunkSeconds: 20,
@@ -55,15 +75,22 @@ const LANGUAGES: Record<string, string> = {
 
 export class NoteTranscriptionSettingTab extends PluginSettingTab {
   plugin: NoteTranscriptionPlugin;
+  private refreshTimer: number | null = null;
 
   constructor(app: App, plugin: NoteTranscriptionPlugin) {
     super(app, plugin);
     this.plugin = plugin;
   }
 
+  hide(): void {
+    if (this.refreshTimer !== null) window.clearInterval(this.refreshTimer);
+    this.refreshTimer = null;
+  }
+
   async display(): Promise<void> {
     const { containerEl } = this;
     const s = this.plugin.settings;
+    const server = this.plugin.server;
     containerEl.empty();
 
     new Setting(containerEl)
@@ -81,6 +108,173 @@ export class NoteTranscriptionSettingTab extends PluginSettingTab {
             s.defaultMode = v as "dictation" | "lecture";
             await this.plugin.saveSettings();
           })
+      );
+
+    new Setting(containerEl).setName("Whisper").setHeading();
+
+    new Setting(containerEl)
+      .setName("Run Whisper for me")
+      .setDesc(
+        "On: The plugin downloads Whisper and the model, starts it when you click the mic and stops it when Obsidian closes. " +
+          "Off: use a Whisper server you run yourself."
+      )
+      .addToggle((t) =>
+        t.setValue(s.serverMode === "managed").onChange(async (v) => {
+          s.serverMode = v ? "managed" : "external";
+          if (!v) server.stop();
+          await this.plugin.saveSettings();
+          this.display();
+        })
+      );
+
+    if (s.serverMode === "managed") {
+      new Setting(containerEl)
+        .setName("Model")
+        .setDesc("Downloaded automatically the first time you use it. Switching restarts Whisper.")
+        .addDropdown((d) => {
+          (Object.keys(MODELS) as ModelId[]).forEach((id) => d.addOption(id, MODELS[id].label));
+          d.setValue(s.whisperModel).onChange(async (v) => {
+            s.whisperModel = v as ModelId;
+            server.stop();
+            await this.plugin.saveSettings();
+            this.display();
+          });
+        });
+
+      // Status + actions
+      const status = new Setting(containerEl).setName("Status");
+      const renderStatus = () => {
+        const parts = [
+          `Whisper program: ${server.serverDescription()}`,
+          ...(Object.keys(MODELS) as ModelId[]).map(
+            (id) => `${MODELS[id].file}: ${server.isModelInstalled(id) ? "downloaded" : "not downloaded"}`
+          ),
+          `Running: ${server.isRunning ? "yes" : "no"}`,
+        ];
+        if (this.plugin.setupProgress) parts.push(this.plugin.setupProgress);
+        status.descEl.empty();
+        parts.forEach((p) => status.descEl.createDiv({ text: p }));
+      };
+      renderStatus();
+      status.addButton((b) =>
+        b
+          .setButtonText("Download now")
+          .setCta()
+          .setDisabled(server.isInstalling)
+          .onClick(async () => {
+            b.setDisabled(true);
+            await this.plugin.runSetup();
+            this.display();
+          })
+      );
+      status.addExtraButton((b) =>
+        b
+          .setIcon("folder-open")
+          .setTooltip("Show downloaded files")
+          .onClick(() => {
+            // eslint-disable-next-line @typescript-eslint/no-var-requires
+            const { shell } = require("electron");
+            require("fs").mkdirSync(server.dataDir, { recursive: true });
+            shell.openPath(server.dataDir);
+          })
+      );
+      if (server.isModelInstalled(s.whisperModel === "base" ? "large-v3-turbo" : "base")) {
+        const other: ModelId = s.whisperModel === "base" ? "large-v3-turbo" : "base";
+        status.addExtraButton((b) =>
+          b
+            .setIcon("trash")
+            .setTooltip(`Delete the unused ${MODELS[other].file} to free disk space`)
+            .onClick(() => {
+              server.removeModel(other);
+              this.display();
+            })
+        );
+      }
+      this.hide();
+      this.refreshTimer = window.setInterval(renderStatus, 1000);
+
+      new Setting(containerEl)
+        .setName("Stop Whisper when idle (minutes)")
+        .setDesc("Frees memory when you're not dictating. 0 = keep it running until Obsidian closes.")
+        .addText((t) =>
+          t.setValue(String(s.idleMinutes)).onChange(async (v) => {
+            const n = parseInt(v, 10);
+            s.idleMinutes = isNaN(n) || n < 0 ? DEFAULT_SETTINGS.idleMinutes : n;
+            await this.plugin.saveSettings();
+          })
+        );
+
+      new Setting(containerEl).setName("Advanced").setHeading();
+      new Setting(containerEl)
+        .setName("Port")
+        .setDesc("Local port Whisper listens on. Change only if something else uses it.")
+        .addText((t) =>
+          t.setValue(String(s.port)).onChange(async (v) => {
+            const n = parseInt(v, 10);
+            s.port = n > 0 && n < 65536 ? n : DEFAULT_SETTINGS.port;
+            server.stop();
+            await this.plugin.saveSettings();
+          })
+        );
+      new Setting(containerEl)
+        .setName("Whisper server program")
+        .setDesc("Optional. Full path to a whisper-server you already have; leave empty to download one automatically.")
+        .addText((t) =>
+          t
+            .setPlaceholder("(automatic)")
+            .setValue(s.customServerPath)
+            .onChange(async (v) => {
+              s.customServerPath = v.trim();
+              server.stop();
+              await this.plugin.saveSettings();
+            })
+        );
+    } else {
+      new Setting(containerEl)
+        .setName("Whisper server URL")
+        .setDesc(
+          "whisper.cpp: http://127.0.0.1:8080/inference. OpenAI-compatible servers such as speaches: http://localhost:8000/v1/audio/transcriptions"
+        )
+        .addText((t) =>
+          t
+            .setPlaceholder(DEFAULT_SETTINGS.endpoint)
+            .setValue(s.endpoint)
+            .onChange(async (v) => {
+              s.endpoint = v.trim() || DEFAULT_SETTINGS.endpoint;
+              await this.plugin.saveSettings();
+            })
+        );
+      new Setting(containerEl)
+        .setName("Model name")
+        .setDesc("Leave empty for whisper.cpp. For speaches, e.g. Systran/faster-whisper-small.")
+        .addText((t) =>
+          t
+            .setPlaceholder("(server default)")
+            .setValue(s.model)
+            .onChange(async (v) => {
+              s.model = v.trim();
+              await this.plugin.saveSettings();
+            })
+        );
+    }
+
+    new Setting(containerEl)
+      .setName("Test Whisper")
+      .setDesc(s.serverMode === "managed" ? "Starts Whisper (downloading first if needed) and checks it answers." : "Checks the server answers.")
+      .addButton((b) =>
+        b.setButtonText("Test").onClick(async () => {
+          b.setDisabled(true).setButtonText("Testing…");
+          try {
+            if (s.serverMode === "managed") await this.plugin.runSetup();
+            const opts = await this.plugin.transcribeOptions();
+            await transcribe(encodeWav(new Float32Array(16000), 16000), opts, "");
+            new Notice("Note Transcription: Whisper is running and answering. ✔");
+          } catch (e) {
+            new Notice("Note Transcription: test failed. " + String((e as Error)?.message ?? e), 15000);
+          } finally {
+            b.setDisabled(false).setButtonText("Test");
+          }
+        })
       );
 
     new Setting(containerEl)
@@ -157,13 +351,26 @@ export class NoteTranscriptionSettingTab extends PluginSettingTab {
 
     new Setting(containerEl)
       .setName("Browser noise suppression")
-      .setDesc("Turn on in a very noisy room, or if the microphone picks up your speakers.")
+      .setDesc("Off (recommended): Whisper gets the raw microphone sound, which it understands best. Turn on only in a very noisy room or if you hear echo from speakers.")
       .addToggle((t) =>
         t.setValue(s.browserProcessing).onChange(async (v) => {
           s.browserProcessing = v;
           await this.plugin.saveSettings();
         })
       );
+
+    if (s.serverMode === "managed") {
+      new Setting(containerEl)
+        .setName("Careful decoding (beam search)")
+        .setDesc("Whisper considers several candidate transcriptions and keeps the best. More accurate, somewhat slower. Restarts Whisper when changed.")
+        .addToggle((t) =>
+          t.setValue(s.beamSearch).onChange(async (v) => {
+            s.beamSearch = v;
+            server.stop();
+            await this.plugin.saveSettings();
+          })
+        );
+    }
 
     new Setting(containerEl).setName("Lectures").setHeading();
 
