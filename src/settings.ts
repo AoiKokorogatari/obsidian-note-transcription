@@ -1,4 +1,4 @@
-import { App, Notice, PluginSettingTab, Setting } from "obsidian";
+import { App, ButtonComponent, Notice, PluginSettingTab, Setting } from "obsidian";
 import type NoteTranscriptionPlugin from "./main";
 import { MODELS, ModelId } from "./server";
 import { transcribe } from "./transcriber";
@@ -143,6 +143,7 @@ export class NoteTranscriptionSettingTab extends PluginSettingTab {
 
       // Status + actions
       const status = new Setting(containerEl).setName("Status");
+      let download: ButtonComponent | null = null;
       const renderStatus = () => {
         const parts = [
           `Whisper program: ${server.serverDescription()}`,
@@ -154,19 +155,24 @@ export class NoteTranscriptionSettingTab extends PluginSettingTab {
         if (this.plugin.setupProgress) parts.push(this.plugin.setupProgress);
         status.descEl.empty();
         parts.forEach((p) => status.descEl.createDiv({ text: p }));
+
+        const downloaded = !this.plugin.needsSetup();
+        download?.setButtonText(downloaded ? "Downloaded" : "Download now").setDisabled(downloaded || server.isInstalling);
+        download?.buttonEl.toggleClass("mod-cta", !downloaded);
+        download?.buttonEl.toggleClass("note-transcription-downloaded", downloaded);
       };
-      renderStatus();
-      status.addButton((b) =>
-        b
-          .setButtonText("Download now")
-          .setCta()
-          .setDisabled(server.isInstalling)
-          .onClick(async () => {
-            b.setDisabled(true);
+      status.addButton((b) => {
+        download = b.onClick(async () => {
+          b.setDisabled(true);
+          try {
             await this.plugin.runSetup();
-            this.display();
-          })
-      );
+          } catch {
+            /* already reported */
+          }
+          this.display();
+        });
+      });
+      renderStatus();
       status.addExtraButton((b) =>
         b
           .setIcon("folder-open")

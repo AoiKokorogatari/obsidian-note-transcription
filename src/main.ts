@@ -142,7 +142,8 @@ export default class NoteTranscriptionPlugin extends Plugin {
     return this.settings.serverMode === "managed";
   }
 
-  private needsSetup(): boolean {
+  /** Whether the Whisper program or the chosen model still has to be downloaded. */
+  needsSetup(): boolean {
     return this.managed && (!this.server.serverProgram() || !this.server.isModelInstalled(this.settings.whisperModel));
   }
 

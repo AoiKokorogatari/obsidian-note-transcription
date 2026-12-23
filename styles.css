@@ -21,3 +21,10 @@
   0%, 100% { opacity: 1; }
   50% { opacity: 0.35; }
 }
+button.note-transcription-downloaded,
+button.note-transcription-downloaded:hover {
+  background-color: var(--background-modifier-border);
+  color: var(--text-muted);
+  box-shadow: none;
+  cursor: default;
+}

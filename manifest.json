@@ -1,7 +1,7 @@
 {
   "id": "obsidian-note-transcription",
   "name": "Obsidian Note Transcription",
-  "version": "2.1.0",
+  "version": "2.1.1",
   "minAppVersion": "1.4.0",
   "description": "Dictate or record a lecture into a foldable callout in your note. Whisper runs on your own computer: no key, no cloud, no terminal.",
   "author": "Radu Nedescu",

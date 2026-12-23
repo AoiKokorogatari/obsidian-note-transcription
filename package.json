@@ -1,6 +1,6 @@
 {
   "name": "obsidian-note-transcription",
-  "version": "2.1.0",
+  "version": "2.1.1",
   "private": true,
   "description": "Dictation and lecture transcription into the active Obsidian note.",
   "main": "main.js",
