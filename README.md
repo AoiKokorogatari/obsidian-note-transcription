@@ -15,15 +15,7 @@ The first time you click the microphone, the plugin downloads what is missing an
 - **The Whisper program.** On a Mac with Homebrew's `whisper-cpp` installed, that one is used and nothing is downloaded. This is the fastest option on Apple Silicon. Otherwise it's Mozilla's whisperfile on macOS and Linux (about 300 MB) or whisper.cpp on Windows (about 10 MB).
 - **The model** you chose in settings (see below).
 
-### Coming from Voice Scribe
-
-Your settings are copied the first time this plugin starts, and the Whisper files Voice Scribe downloaded are used where they are. So disable and delete the **Voice Scribe plugin**, otherwise you'll have two microphones in the status bar, but **keep its folder of downloads**:
-
-- macOS: `~/Library/Application Support/Voice Scribe/`
-- Windows: `%APPDATA%\Voice Scribe\`
-- Linux: `~/.local/share/voice-scribe/`
-
-New installs use a folder named after this plugin in the same place.
+These files are kept outside your vault, so they aren't synced. The folder button next to **Status** in the plugin's settings opens them.
 
 ## Updates
 
